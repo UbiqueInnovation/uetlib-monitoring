@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 4.0.0 - UNRELEASED
+
+- Add check suppression: suppress failures of a check, or of single items of an `ItemizedStatusCheck`, until the check
+  passes or the suppression is revoked (`CheckSuppressionService`).
+- Add `/check/suppressions` endpoints, disabled by default. They are not secured by this library: only enable them
+  (`ch.uetlib.monitoring.check-suppression.endpoints.enabled=true`) where they require authentication, e.g. OIDC.
+
 ## 3.2.0
 
 - `uetlib-parent` updated to
