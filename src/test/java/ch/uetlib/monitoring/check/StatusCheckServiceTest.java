@@ -1,18 +1,18 @@
 package ch.uetlib.monitoring.check;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.InstanceOfAssertFactories.map;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import static java.util.stream.Collectors.joining;
 
 import ch.uetlib.monitoring.check.models.CheckFailed;
 import ch.uetlib.monitoring.check.models.CheckItem;
+import ch.uetlib.monitoring.check.models.CheckItemResult;
 import ch.uetlib.monitoring.check.models.CheckLevel;
 import ch.uetlib.monitoring.check.models.CheckResult;
 import ch.uetlib.monitoring.check.models.CheckResults;
 import ch.uetlib.monitoring.check.models.CheckStatus;
 import ch.uetlib.monitoring.check.models.SimpleCheckItem;
-import ch.uetlib.monitoring.check.models.SuppressedCheckItem;
 import ch.uetlib.monitoring.check.suppression.CheckSuppression;
 import ch.uetlib.monitoring.check.suppression.CheckSuppression.Until;
 import ch.uetlib.monitoring.check.suppression.CheckSuppressionService;
@@ -31,9 +31,12 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Semaphore;
 import java.util.stream.Stream;
 
 class StatusCheckServiceTest {
+
+    private static final Instant EXPIRY = Instant.now().plus(Duration.ofDays(1));
 
     private final JobCheck jobCheck = new JobCheck();
     private final OtherJobCheck otherJobCheck = new OtherJobCheck();
@@ -68,78 +71,74 @@ class StatusCheckServiceTest {
     }
 
     @Test
+    void runsWithoutSuppressionService() {
+        plainCheck.status = new CheckFailed("down");
+        final var service = new StatusCheckService(List.of(plainCheck));
+
+        final var result = result(service.runChecks(CheckLevel.ERROR), PlainCheck.class);
+
+        assertThat(result.result()).isEqualTo(plainCheck.status);
+    }
+
+    @Test
     void someItemsSuppressed() {
         jobCheck.failing("job:a", "job:b");
         final var suppression =
-                suppressionService.create("JobCheck", "job:a", Until.MANUAL, null, null);
+                suppressionService.create("JobCheck", "job:a", Until.MANUAL, EXPIRY, null);
 
         final var result = result(statusCheckService.runChecks(CheckLevel.ERROR), JobCheck.class);
 
         assertThat(result.level()).isEqualTo(CheckLevel.ERROR);
-        assertThat(failed(result).reason()).isEqualTo("Jobs failed: job:b");
-        assertThat(failed(result).context())
-                .isEqualTo(
-                        Map.of(
-                                "failures",
-                                List.of(new SimpleCheckItem("job:b")),
-                                "suppressed",
-                                List.of(
-                                        new SuppressedCheckItem(
-                                                new SimpleCheckItem("job:a"),
-                                                List.of(suppression.id())))));
+        assertThat(failed(result).reason()).isEqualTo("Jobs failed: job:a, job:b");
+        assertThat(failed(result).context()).isEqualTo(jobCheck.failingItems());
+        assertThat(result.alertable()).isTrue();
+        assertThat(result.items())
+                .containsExactly(
+                        new CheckItemResult("job:a", List.of(suppression.id())),
+                        new CheckItemResult("job:b", List.of()));
     }
 
     @Test
     void someItemsSuppressedKeepsLevel() {
         otherJobCheck.failing("job:a", "job:b");
-        suppressionService.create("OtherJobCheck", "job:a", Until.MANUAL, null, null);
+        suppressionService.create("OtherJobCheck", "job:a", Until.MANUAL, EXPIRY, null);
 
         final var result =
                 result(statusCheckService.runChecks(CheckLevel.INFO), OtherJobCheck.class);
 
         assertThat(result.level()).isEqualTo(CheckLevel.WARNING);
-        assertThat(failed(result).reason()).isEqualTo("Jobs failed: job:b");
+        assertThat(failed(result).reason()).isEqualTo("Jobs failed: job:a, job:b");
     }
 
     @Test
-    void allItemsSuppressedDemotedToInfo() {
+    void allItemsSuppressedStillReportObservedFailure() {
         jobCheck.failing("job:a", "job:b");
-        final var suppression =
-                suppressionService.create("JobCheck", null, Until.MANUAL, null, null);
+        suppressionService.create("JobCheck", "job:a", Until.MANUAL, EXPIRY, null);
+        suppressionService.create("JobCheck", "job:b", Until.MANUAL, EXPIRY, null);
 
-        final var errorResults = statusCheckService.runChecks(CheckLevel.ERROR);
-        assertThat(errorResults.checks())
-                .extracting(CheckResult::check)
-                .doesNotContain(JobCheck.class);
-        assertThat(errorResults.allPassed()).isTrue();
+        final var results = statusCheckService.runChecks(CheckLevel.ERROR);
+        final var result = result(results, JobCheck.class);
 
-        final var result = result(statusCheckService.runChecks(CheckLevel.INFO), JobCheck.class);
-        assertThat(result.level()).isEqualTo(CheckLevel.INFO);
+        assertThat(result.level()).isEqualTo(CheckLevel.ERROR);
         assertThat(result.result().passed()).isFalse();
-        assertThat(failed(result).reason()).isEqualTo("Jobs failed: job:a, job:b (suppressed)");
-        assertThat(failed(result).context())
-                .isEqualTo(
-                        Map.of(
-                                "suppressed",
-                                List.of(
-                                        new SuppressedCheckItem(
-                                                new SimpleCheckItem("job:a"),
-                                                List.of(suppression.id())),
-                                        new SuppressedCheckItem(
-                                                new SimpleCheckItem("job:b"),
-                                                List.of(suppression.id())))));
+        assertThat(failed(result).reason()).isEqualTo("Jobs failed: job:a, job:b");
+        assertThat(result.items()).allMatch(CheckItemResult::suppressed);
+        assertThat(results.allPassed()).isFalse();
+        assertThat(results.hasAlertableFailures()).isFalse();
     }
 
     @Test
     void untilPassedResolvedOnceItemPasses() {
         jobCheck.failing("job:a");
-        suppressionService.create("JobCheck", "job:a", Until.PASSED, null, null);
+        suppressionService.create("JobCheck", "job:a", Until.PASSED, EXPIRY, null);
 
         statusCheckService.runChecks(CheckLevel.ERROR);
         assertThat(suppressionService.active()).hasSize(1);
 
         jobCheck.failing("job:b");
         statusCheckService.runChecks(CheckLevel.ERROR);
+        assertThat(suppressionService.active()).hasSize(1);
+        statusCheckService.runChecksAndResolveSuppressions(CheckLevel.ERROR);
         assertThat(suppressionService.active()).isEmpty();
 
         jobCheck.failing("job:a");
@@ -150,22 +149,26 @@ class StatusCheckServiceTest {
     @Test
     void untilPassedOfWholeCheck() {
         jobCheck.failing("job:a", "job:b");
-        suppressionService.create("JobCheck", null, Until.PASSED, null, null);
+        final var suppression =
+                suppressionService.create("JobCheck", null, Until.PASSED, EXPIRY, null);
 
         jobCheck.failing("job:b");
-        statusCheckService.runChecks(CheckLevel.ERROR);
-        assertThat(suppressionService.active()).hasSize(1);
+        final var results = statusCheckService.runChecksAndResolveSuppressions(CheckLevel.ERROR);
+        final var result = result(results, JobCheck.class);
+        assertThat(result.suppressionIds()).containsExactly(suppression.id());
+        assertThat(result.items()).allMatch(CheckItemResult::suppressed);
+        assertThat(suppressionService.active()).containsExactly(suppression);
 
         jobCheck.failing();
-        statusCheckService.runChecks(CheckLevel.ERROR);
+        statusCheckService.runChecksAndResolveSuppressions(CheckLevel.ERROR);
         assertThat(suppressionService.active()).isEmpty();
     }
 
     @Test
     void manualNotResolvedWhenPassing() {
-        suppressionService.create("JobCheck", "job:a", Until.MANUAL, null, null);
+        suppressionService.create("JobCheck", "job:a", Until.MANUAL, EXPIRY, null);
 
-        statusCheckService.runChecks(CheckLevel.ERROR);
+        statusCheckService.runChecksAndResolveSuppressions(CheckLevel.ERROR);
 
         assertThat(suppressionService.active()).hasSize(1);
     }
@@ -174,109 +177,101 @@ class StatusCheckServiceTest {
     void itemInEveryCheck() {
         jobCheck.failing("job:a");
         otherJobCheck.failing("job:a", "job:b");
-        suppressionService.create(null, "job:a", Until.PASSED, null, null);
+        final var suppression =
+                suppressionService.create(null, "job:a", Until.MANUAL, EXPIRY, null);
 
-        final var results = statusCheckService.runChecks(CheckLevel.INFO);
-        assertThat(result(results, JobCheck.class).level()).isEqualTo(CheckLevel.INFO);
-        assertThat(failed(result(results, OtherJobCheck.class)).reason())
-                .isEqualTo("Jobs failed: job:b");
+        final var results = statusCheckService.runChecksAndResolveSuppressions(CheckLevel.INFO);
+        assertThat(result(results, JobCheck.class).alertable()).isFalse();
+        assertThat(result(results, OtherJobCheck.class).alertable()).isTrue();
 
-        // Still failing in OtherJobCheck
         jobCheck.failing();
-        statusCheckService.runChecks(CheckLevel.ERROR);
-        assertThat(suppressionService.active()).hasSize(1);
-
-        // Not all checks ran
-        otherJobCheck.failing("job:b");
-        statusCheckService.runChecks(CheckLevel.ERROR, List.of("JobCheck", "OtherJobCheck"));
-        assertThat(suppressionService.active()).hasSize(1);
-
-        statusCheckService.runChecks(CheckLevel.ERROR);
-        assertThat(suppressionService.active()).isEmpty();
+        otherJobCheck.failing();
+        statusCheckService.runChecksAndResolveSuppressions(CheckLevel.INFO);
+        assertThat(suppressionService.active()).containsExactly(suppression);
     }
 
     @Test
-    void throwingCheckResolvesNothing() {
+    void throwingCheckRemainsAlertableAndDoesNotResolveItsSuppression() {
         final var throwingCheck = new ThrowingCheck();
         useChecks(jobCheck, throwingCheck);
-        suppressionService.create(null, "job:a", Until.PASSED, null, null);
-        suppressionService.create("ThrowingCheck", null, Until.PASSED, null, null);
+        suppressionService.create("ThrowingCheck", null, Until.PASSED, EXPIRY, null);
+        suppressionService.create("JobCheck", null, Until.PASSED, EXPIRY, null);
 
-        final var results = statusCheckService.runChecks(CheckLevel.ERROR);
-
+        final var results = statusCheckService.runChecksAndResolveSuppressions(CheckLevel.ERROR);
         final var result = result(results, StatusCheckService.class);
         assertThat(result.level()).isEqualTo(CheckLevel.ERROR);
+        assertThat(result.alertable()).isTrue();
         assertThat(failed(result).reason()).isEqualTo("boom");
-        assertThat(suppressionService.active()).hasSize(2);
+        assertThat(suppressionService.active())
+                .extracting(CheckSuppression::checkName)
+                .containsExactly("ThrowingCheck");
 
         throwingCheck.throwing = false;
-        statusCheckService.runChecks(CheckLevel.ERROR);
+        statusCheckService.runChecksAndResolveSuppressions(CheckLevel.ERROR);
         assertThat(suppressionService.active()).isEmpty();
     }
 
     @Test
     void customIsResolved() {
         final var suppression =
-                suppressionService.create("DatasetCheck", "dataset:x", Until.PASSED, null, null);
+                suppressionService.create("datasets", "dataset:x", Until.PASSED, EXPIRY, null);
 
-        // No newer run since the suppression was created
         datasetCheck.failing(new Dataset("x", suppression.createdAt().minus(Duration.ofHours(1))));
-        var result = result(statusCheckService.runChecks(CheckLevel.INFO), DatasetCheck.class);
-        assertThat(result.level()).isEqualTo(CheckLevel.INFO);
-        assertThat(suppressionService.active()).hasSize(1);
+        var results = statusCheckService.runChecksAndResolveSuppressions(CheckLevel.ERROR);
+        assertThat(result(results, DatasetCheck.class).alertable()).isFalse();
+        assertThat(suppressionService.active()).containsExactly(suppression);
 
-        // A newer run resolves the suppression, even though the dataset is still failing
+        // A newer run can resolve the suppression even when the dataset still fails.
         datasetCheck.failing(new Dataset("x", suppression.createdAt().plusSeconds(1)));
-        result = result(statusCheckService.runChecks(CheckLevel.INFO), DatasetCheck.class);
-        assertThat(result.level()).isEqualTo(CheckLevel.INFO);
-        assertThat(suppressionService.active()).isEmpty();
+        assertThat(statusCheckService.runChecks(CheckLevel.ERROR).hasAlertableFailures()).isFalse();
+        assertThat(suppressionService.active()).containsExactly(suppression);
 
-        result = result(statusCheckService.runChecks(CheckLevel.INFO), DatasetCheck.class);
-        assertThat(result.level()).isEqualTo(CheckLevel.ERROR);
+        results = statusCheckService.runChecksAndResolveSuppressions(CheckLevel.ERROR);
+        assertThat(result(results, DatasetCheck.class).alertable()).isTrue();
+        assertThat(suppressionService.active()).isEmpty();
     }
 
     @Test
-    void customContextForUnsuppressedItems() {
+    void customContextKeepsAllObservedItems() {
         final var latest = Instant.now();
         datasetCheck.failing(new Dataset("x", latest), new Dataset("y", latest));
-        suppressionService.create("DatasetCheck", "dataset:x", Until.MANUAL, null, null);
+        suppressionService.create("datasets", "dataset:x", Until.MANUAL, EXPIRY, null);
 
         final var result =
                 result(statusCheckService.runChecks(CheckLevel.ERROR), DatasetCheck.class);
 
-        assertThat(failed(result).context())
-                .asInstanceOf(map(String.class, Object.class))
-                .containsEntry("failures", Map.of("outdated", List.of("y")));
+        assertThat(failed(result).context()).isEqualTo(Map.of("outdated", List.of("x", "y")));
+        assertThat(result.items())
+                .extracting(CheckItemResult::key)
+                .containsExactly("dataset:x", "dataset:y");
     }
 
     @Test
     void plainCheckSuppressedAsWhole() {
         plainCheck.status = new CheckFailed("down", Map.of("host", "db"));
         final var suppression =
-                suppressionService.create("PlainCheck", null, Until.PASSED, null, null);
+                suppressionService.create("PlainCheck", null, Until.PASSED, EXPIRY, null);
 
-        var result = result(statusCheckService.runChecks(CheckLevel.INFO), PlainCheck.class);
-        assertThat(result.level()).isEqualTo(CheckLevel.INFO);
-        assertThat(failed(result).reason()).isEqualTo("down (suppressed)");
-        assertThat(failed(result).context())
-                .isEqualTo(
-                        Map.of(
-                                "suppressionIds",
-                                List.of(suppression.id()),
-                                "context",
-                                Map.of("host", "db")));
-        assertThat(suppressionService.active()).hasSize(1);
+        var result = result(statusCheckService.runChecks(CheckLevel.ERROR), PlainCheck.class);
+        assertThat(result.level()).isEqualTo(CheckLevel.ERROR);
+        assertThat(result.result()).isEqualTo(plainCheck.status);
+        assertThat(result.alertable()).isFalse();
+        assertThat(result.suppressionIds()).containsExactly(suppression.id());
 
         plainCheck.status = CheckStatus.CHECK_PASSED;
-        result = result(statusCheckService.runChecks(CheckLevel.INFO), PlainCheck.class);
+        result =
+                result(
+                        statusCheckService.runChecksAndResolveSuppressions(CheckLevel.ERROR),
+                        PlainCheck.class);
         assertThat(result.result().passed()).isTrue();
+        assertThat(result.suppressionIds()).isEmpty();
         assertThat(suppressionService.active()).isEmpty();
     }
 
     @Test
     void plainCheckNotSuppressedByItem() {
         plainCheck.status = new CheckFailed("down");
-        suppressionService.create("PlainCheck", "host:db", Until.MANUAL, null, null);
+        suppressionService.create(null, "host:db", Until.MANUAL, EXPIRY, null);
 
         final var result = result(statusCheckService.runChecks(CheckLevel.ERROR), PlainCheck.class);
 
@@ -287,7 +282,7 @@ class StatusCheckServiceTest {
     @Test
     void directCheckIgnoresSuppressions() {
         jobCheck.failing("job:a");
-        suppressionService.create("JobCheck", null, Until.MANUAL, null, null);
+        suppressionService.create("JobCheck", null, Until.MANUAL, EXPIRY, null);
 
         assertThat(jobCheck.check())
                 .isEqualTo(
@@ -311,7 +306,8 @@ class StatusCheckServiceTest {
         final var latest = Instant.parse("2026-12-01T00:00:00Z");
         datasetCheck.failing(new Dataset("x", latest), new Dataset("y", latest));
         jobCheck.failing("job:a");
-        suppressionService.create("DatasetCheck", "dataset:x", Until.MANUAL, null, null);
+        final var suppression =
+                suppressionService.create("datasets", "dataset:x", Until.MANUAL, EXPIRY, null);
 
         final var json =
                 JsonMapper.builder()
@@ -320,9 +316,34 @@ class StatusCheckServiceTest {
 
         assertThat(json)
                 .contains("\"key\":\"job:a\"")
+                .contains("\"checkName\":\"datasets\"")
                 .contains("\"key\":\"dataset:x\"")
-                .contains("\"id\":\"x\"")
-                .contains("\"suppressionIds\":[");
+                .contains("\"suppressionIds\":[\"" + suppression.id() + "\"]");
+    }
+
+    @Test
+    void stalledStoreCannotHoldUpAResult() {
+        plainCheck.status = new CheckFailed("down");
+        final var release = new Semaphore(0);
+        final var store =
+                new InMemoryCheckSuppressionStore() {
+                    @Override
+                    public List<CheckSuppression> findAll() {
+                        release.acquireUninterruptibly();
+                        return super.findAll();
+                    }
+                };
+        final var checks = List.<StatusCheck>of(plainCheck);
+        final var service = new StatusCheckService(checks, suppressionService(store, checks));
+
+        try {
+            final var results =
+                    assertTimeoutPreemptively(
+                            Duration.ofSeconds(3), () -> service.runChecks(CheckLevel.ERROR));
+            assertThat(results.hasAlertableFailures()).isTrue();
+        } finally {
+            release.release();
+        }
     }
 
     private void useChecks(final StatusCheck... checks) {
@@ -392,6 +413,11 @@ class StatusCheckServiceTest {
     private static final class DatasetCheck implements ItemizedStatusCheck<Dataset> {
 
         private List<Dataset> failing = List.of();
+
+        @Override
+        public String checkName() {
+            return "datasets";
+        }
 
         void failing(final Dataset... datasets) {
             failing = List.of(datasets);

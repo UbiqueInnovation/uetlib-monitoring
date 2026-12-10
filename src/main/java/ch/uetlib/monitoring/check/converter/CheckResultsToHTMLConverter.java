@@ -113,26 +113,42 @@ public class CheckResultsToHTMLConverter {
         return table(
                 thead(
                         tr(
-                                th("Check (Class Name)"),
+                                th("Check"),
                                 th("Result"),
                                 th("Failure Reason"),
-                                th("Failure Context"))),
+                                th("Failure Context"),
+                                th("Suppression"))),
                 tbody(
                         each(
                                 results.checks(),
                                 check ->
                                         tr(
-                                                        td(check.check().getSimpleName()),
+                                                        td(check.checkName()),
                                                         td(
                                                                 check.result().passed()
                                                                         ? "OK"
                                                                         : check.level().toString()),
                                                         td(checkFailureReason(check.result())),
-                                                        td(checkFailureContext(check.result())))
+                                                        td(checkFailureContext(check.result())),
+                                                        td(checkSuppressions(check)))
                                                 .withClass(checkTrClass(check)))),
                 tfoot(
-                        tr(td("All passed"), td(String.valueOf(results.allPassed())), td(), td())
+                        tr(
+                                        td("All passed"),
+                                        td(String.valueOf(results.allPassed())),
+                                        td(),
+                                        td(),
+                                        td())
                                 .withClass(allChecksTrClass(results))));
+    }
+
+    private @Nullable DomContent checkSuppressions(final CheckResult check) {
+        if (!check.suppressionIds().isEmpty()) {
+            return text("Whole check suppressed");
+        }
+        final var suppressedItems =
+                check.items().stream().filter(CheckItemResult::suppressed).toList();
+        return suppressedItems.isEmpty() ? null : ul(each(suppressedItems, item -> li(item.key())));
     }
 
     private String checkFailureReason(final CheckStatus status) {

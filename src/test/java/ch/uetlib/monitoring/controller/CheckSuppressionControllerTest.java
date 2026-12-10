@@ -31,13 +31,14 @@ import java.util.UUID;
 @ContextConfiguration(classes = CheckControllerTestConfig.class)
 class CheckSuppressionControllerTest extends BaseControllerTest {
 
+    private static final Instant EXPIRY = Instant.parse("2027-01-01T00:00:00Z");
     private static final CheckSuppression SUPPRESSION =
             new CheckSuppression(
                     UUID.randomUUID(),
                     "JobCheck",
                     "job:a",
                     Until.PASSED,
-                    null,
+                    EXPIRY,
                     "known issue",
                     Instant.parse("2026-12-01T00:00:00Z"));
 
@@ -58,7 +59,8 @@ class CheckSuppressionControllerTest extends BaseControllerTest {
 
     @Test
     void create() throws Exception {
-        when(checkSuppressionService.create("JobCheck", "job:a", Until.PASSED, null, "known issue"))
+        when(checkSuppressionService.create(
+                        "JobCheck", "job:a", Until.PASSED, EXPIRY, "known issue"))
                 .thenReturn(SUPPRESSION);
 
         testRequest(
@@ -67,7 +69,7 @@ class CheckSuppressionControllerTest extends BaseControllerTest {
                         .content(
                                 """
                                 {"checkName": "JobCheck", "itemKey": "job:a", "until": "PASSED",
-                                 "comment": "known issue"}
+                                 "comment": "known issue", "expiresAt": "2027-01-01T00:00:00Z"}
                                 """),
                 status().isCreated(),
                 jsonPath("$.id").value(SUPPRESSION.id().toString()));
@@ -83,10 +85,10 @@ class CheckSuppressionControllerTest extends BaseControllerTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(
                                 """
-                                {"checkName": "UnknownCheck", "until": "MANUAL"}
+                                {"checkName": "UnknownCheck", "until": "MANUAL", "expiresAt": "2027-01-01T00:00:00Z"}
                                 """),
                 status().isBadRequest());
-        verify(checkSuppressionService).create("UnknownCheck", null, Until.MANUAL, null, null);
+        verify(checkSuppressionService).create("UnknownCheck", null, Until.MANUAL, EXPIRY, null);
     }
 
     @Test
@@ -96,7 +98,20 @@ class CheckSuppressionControllerTest extends BaseControllerTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(
                                 """
-                                {"checkName": "JobCheck"}
+                                {"checkName": "JobCheck", "expiresAt": "2027-01-01T00:00:00Z"}
+                                """),
+                status().isBadRequest());
+        verifyNoInteractions(checkSuppressionService);
+    }
+
+    @Test
+    void createRequiresExpiry() throws Exception {
+        testRequest(
+                post("/check/suppressions")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(
+                                """
+                                {"checkName": "JobCheck", "until": "MANUAL"}
                                 """),
                 status().isBadRequest());
         verifyNoInteractions(checkSuppressionService);
