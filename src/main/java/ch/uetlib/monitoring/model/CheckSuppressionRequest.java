@@ -16,5 +16,5 @@ public record CheckSuppressionRequest(
         @Nullable String checkName,
         @Nullable String itemKey,
         @NotNull CheckSuppression.Until until,
-        @Nullable Instant expiresAt,
+        @NotNull Instant expiresAt,
         @Nullable String comment) {}

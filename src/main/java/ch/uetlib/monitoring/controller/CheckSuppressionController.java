@@ -17,21 +17,17 @@ import java.util.List;
 import java.util.UUID;
 
 /**
- * Lists, creates and revokes {@link CheckSuppression}s under the check endpoint, at {@code
- * /check/suppressions}.
+ * Lists, creates and revokes {@link CheckSuppression}s under the configured check endpoint. The
+ * default path is {@code /check/suppressions}.
  *
- * <p>disabled unless {@value #ENABLED_PROPERTY}{@code =true}.
- *
- * <p>application needs to restrict {@code /check/suppressions} and {@code /check/suppressions/**}
+ * <p>Configure authentication and authorization for the suppression collection and its individual
+ * resources before setting {@value #ENABLED_PROPERTY}{@code =true}.
  */
 @Validated
 @RestController
 @ConditionalOnProperty(name = CheckSuppressionController.ENABLED_PROPERTY, havingValue = "true")
 @RequestMapping(
-        value = {
-            "/check/suppressions",
-            "${ch.uetlib.monitoring.check-endpoint:/check}/suppressions"
-        },
+        value = "${ch.uetlib.monitoring.check-endpoint:/check}/suppressions",
         produces = MediaType.APPLICATION_JSON_VALUE)
 @CrossOrigin(
         value = {

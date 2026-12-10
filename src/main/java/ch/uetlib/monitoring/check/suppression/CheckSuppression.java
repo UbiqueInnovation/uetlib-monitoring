@@ -24,7 +24,8 @@ import java.util.UUID;
  *     ch.uetlib.monitoring.check.models.CheckItem#key(String, String)}), or {@code null} for every
  *     item (and for failures of checks that report no items)
  * @param until when the suppression ends, besides being revoked or expiring
- * @param expiresAt when the suppression ends at the latest, or {@code null} for no time limit
+ * @param expiresAt the latest time the suppression applies. A legacy entry may have {@code null}
+ *     here and is retained for administration only.
  */
 public record CheckSuppression(
         UUID id,
@@ -38,8 +39,10 @@ public record CheckSuppression(
     /** When a suppression ends, besides being revoked or expiring. */
     public enum Until {
         /**
-         * Once the check no longer reports a matching failure (or, for checks with custom logic,
-         * once {@link ch.uetlib.monitoring.check.ItemizedStatusCheck#isResolved} says so).
+         * A check-specific suppression ends when it matches no failures by default. An itemized
+         * check can customize that rule through {@link
+         * ch.uetlib.monitoring.check.ItemizedStatusCheck#isResolved}. A designated check runner
+         * evaluates recovery. The expiry still applies if no runner resolves it.
          */
         PASSED,
         /** Only when revoked or expired. */

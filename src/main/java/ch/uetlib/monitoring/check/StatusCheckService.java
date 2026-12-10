@@ -2,268 +2,261 @@ package ch.uetlib.monitoring.check;
 
 import static ch.uetlib.core.utils.StringUtils.requireNonBlankElse;
 
-import static java.util.stream.Collectors.toCollection;
 import static java.util.stream.Collectors.toSet;
 
 import ch.uetlib.core.executor.VirtualThreadUtils;
 import ch.uetlib.monitoring.check.models.CheckFailed;
 import ch.uetlib.monitoring.check.models.CheckItem;
+import ch.uetlib.monitoring.check.models.CheckItemResult;
 import ch.uetlib.monitoring.check.models.CheckLevel;
 import ch.uetlib.monitoring.check.models.CheckResult;
 import ch.uetlib.monitoring.check.models.CheckResults;
 import ch.uetlib.monitoring.check.models.CheckStatus;
-import ch.uetlib.monitoring.check.models.SuppressedCheckItem;
 import ch.uetlib.monitoring.check.suppression.CheckSuppression;
 import ch.uetlib.monitoring.check.suppression.CheckSuppressionService;
 
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
 /**
- * Runs the {@link StatusCheck}s and applies the active {@link CheckSuppression}s:
+ * Runs checks and reports observed failures alongside their active suppressions.
  *
- * <ul>
- *   <li>Suppressed items of an {@link ItemizedStatusCheck} are listed under {@code suppressed} in
- *       the context instead of being reported as failures.
- *   <li>A check whose failures are all suppressed still fails, but at level {@link
- *       CheckLevel#INFO}, so it only shows up when asking for that level.
- *   <li>Suppressions that last {@link CheckSuppression.Until#PASSED until the check passes} are
- *       resolved once it does.
- * </ul>
+ * <p>In Spring, set {@code ch.uetlib.monitoring.check-suppression.enabled=true} to apply
+ * suppressions without HTTP management routes. Enabling the {@link
+ * ch.uetlib.monitoring.controller.CheckSuppressionController} also enables suppression for check
+ * runs.
  */
 @Service
 public final class StatusCheckService {
 
-    private static final String SUPPRESSED_REASON_SUFFIX = " (suppressed)";
-
-    private final Logger logger = LoggerFactory.getLogger(StatusCheckService.class);
+    private static final Logger logger = LoggerFactory.getLogger(StatusCheckService.class);
 
     private final Collection<StatusCheck> checks;
-    private final CheckSuppressionService suppressionService;
+    private final @Nullable CheckSuppressionService suppressionService;
+
+    /** Creates a standalone check runner with suppression disabled. */
+    public StatusCheckService(final Collection<StatusCheck> checks) {
+        this(checks, null);
+    }
 
     public StatusCheckService(
             final Collection<StatusCheck> checks,
-            final CheckSuppressionService suppressionService) {
+            final @Nullable CheckSuppressionService suppressionService) {
         this.checks = checks;
         this.suppressionService = suppressionService;
+    }
+
+    @Autowired
+    public StatusCheckService(
+            final Collection<StatusCheck> checks,
+            final @Nullable CheckSuppressionService suppressionService,
+            @Value("${ch.uetlib.monitoring.check-suppression.enabled:false}") final boolean enabled,
+            @Value("${ch.uetlib.monitoring.check-suppression.endpoints.enabled:false}")
+                    final boolean endpointsEnabled) {
+        this(checks, enabled || endpointsEnabled ? suppressionService : null);
     }
 
     public CheckResults runChecks(final CheckLevel checkLevel) {
         return runChecks(checkLevel, null);
     }
 
+    /** Runs the selected checks and reads suppressions for the results. */
     public CheckResults runChecks(
-            final CheckLevel checkLevel, final @Nullable List<String> checkClassNames) {
-        final var suppressions = activeSuppressions();
+            final CheckLevel checkLevel, final @Nullable List<String> checkNames) {
+        return runChecks(checkLevel, checkNames, false);
+    }
+
+    /**
+     * Runs checks and resolves check-specific {@link CheckSuppression.Until#PASSED} suppressions
+     * whose recovery condition is met. With a shared store, call this from the designated owner for
+     * the monitored checks.
+     */
+    public CheckResults runChecksAndResolveSuppressions(final CheckLevel checkLevel) {
+        return runChecks(checkLevel, null, true);
+    }
+
+    private CheckResults runChecks(
+            final CheckLevel checkLevel,
+            final @Nullable List<String> checkNames,
+            final boolean resolve) {
+        final var suppressions =
+                suppressionService == null
+                        ? List.<CheckSuppression>of()
+                        : suppressionService.activeForChecks();
         final var filteredChecks =
-                checkClassNames == null
+                checkNames == null
                         ? checks.stream()
-                        : checks.stream()
-                                .filter(check -> checkClassNames.contains(check.checkName()));
+                        : checks.stream().filter(check -> checkNames.contains(check.checkName()));
 
         final var evaluations =
                 VirtualThreadUtils.mapAll(
-                                (StatusCheck check) -> evaluate(check, suppressions),
+                                (StatusCheck check) -> evaluate(check, suppressions, resolve),
                                 filteredChecks)
                         .toList();
-        resolveSuppressions(suppressions, evaluations, checkClassNames == null);
+        if (resolve && suppressionService != null) {
+            final var resolvedIds =
+                    evaluations.stream()
+                            .flatMap(evaluation -> evaluation.resolvedIds().stream())
+                            .collect(toSet());
+            suppressionService.resolveForChecks(resolvedIds);
+        }
 
-        final var results =
+        return new CheckResults(
                 evaluations.stream()
                         .map(Evaluation::result)
                         .filter(result -> result.level().isSameOrMoreSevereThan(checkLevel))
-                        .sorted(Comparator.comparing(result -> result.check().getCanonicalName()))
-                        .toList();
-        return new CheckResults(results);
+                        .sorted(Comparator.comparing(result -> result.check().getName()))
+                        .toList());
     }
 
-    private List<CheckSuppression> activeSuppressions() {
-        try {
-            return suppressionService.active();
-        } catch (final RuntimeException e) {
-            // Rather report suppressed failures than no results at all
-            logger.warn("Could not load check suppressions, applying none.", e);
-            return List.of();
-        }
-    }
-
-    private Evaluation evaluate(
-            final StatusCheck check, final List<CheckSuppression> suppressions) {
+    private static Evaluation evaluate(
+            final StatusCheck check,
+            final List<CheckSuppression> suppressions,
+            final boolean resolve) {
         final var checkClass = check.getClass();
+        var checkName = checkClass.getSimpleName();
         try {
+            checkName = check.checkName();
             if (check instanceof final ItemizedStatusCheck<?> itemizedCheck) {
-                return evaluateItemized(itemizedCheck, suppressions);
+                return evaluateItemized(itemizedCheck, checkName, suppressions, resolve);
             }
-            return evaluatePlain(check, suppressions);
+            return evaluatePlain(check, checkName, suppressions, resolve);
         } catch (final Exception e) {
-            logger.warn("{} threw an uncaught exception.", checkClass.getCanonicalName(), e);
+            logger.warn("{} threw an uncaught exception.", checkClass.getName(), e);
             final var reason = requireNonBlankElse(e.getMessage(), e.getClass().getSimpleName());
             final var context = Map.of("check", checkClass, "exception", e.getClass());
-            final var result =
+            return new Evaluation(
                     new CheckResult(
                             StatusCheckService.class,
                             CheckLevel.ERROR,
-                            new CheckFailed(reason, context));
-            return new Evaluation(result, true, Set.of(), Set.of());
+                            new CheckFailed(reason, context),
+                            checkName,
+                            List.of(),
+                            List.of()),
+                    Set.of());
         }
     }
 
-    private <I extends CheckItem> Evaluation evaluateItemized(
-            final ItemizedStatusCheck<I> check, final List<CheckSuppression> suppressions) {
-        final var checkName = check.checkName();
-        final var applicableSuppressions =
-                suppressions.stream()
-                        .filter(suppression -> suppression.appliesTo(checkName))
-                        .toList();
+    private static <I extends CheckItem> Evaluation evaluateItemized(
+            final ItemizedStatusCheck<I> check,
+            final String checkName,
+            final List<CheckSuppression> suppressions,
+            final boolean resolve) {
         final var items = check.failingItems();
-
-        final var unsuppressedItems = new ArrayList<I>();
-        final var suppressedItems = new ArrayList<SuppressedCheckItem>();
-        for (final var item : items) {
-            final var suppressionIds =
-                    applicableSuppressions.stream()
-                            .filter(suppression -> suppression.matches(checkName, item.key()))
-                            .map(CheckSuppression::id)
-                            .toList();
-            if (suppressionIds.isEmpty()) {
-                unsuppressedItems.add(item);
+        final var active = new ArrayList<CheckSuppression>();
+        final var resolvedIds = new HashSet<UUID>();
+        for (final var suppression : applicableSuppressions(checkName, suppressions)) {
+            if (resolve
+                    && suppression.isUntilPassedOf(checkName)
+                    && isResolved(check, checkName, suppression, items)) {
+                resolvedIds.add(suppression.id());
             } else {
-                suppressedItems.add(new SuppressedCheckItem(item, suppressionIds));
+                active.add(suppression);
             }
         }
 
-        final var resolvedSuppressionIds =
-                applicableSuppressions.stream()
-                        .filter(suppression -> suppression.isUntilPassedOf(checkName))
-                        .filter(suppression ->
-                                check.isResolved(
-                                        suppression, matchingItems(checkName, suppression, items)))
-                        .map(CheckSuppression::id)
-                        .collect(toSet());
-
-        final var result = itemizedResult(check, items, unsuppressedItems, suppressedItems);
-        final var failingItemKeys = items.stream().map(CheckItem::key).collect(toSet());
-        return new Evaluation(result, false, failingItemKeys, resolvedSuppressionIds);
-    }
-
-    private static <I extends CheckItem> List<I> matchingItems(
-            final String checkName, final CheckSuppression suppression, final List<I> items) {
-        return items.stream().filter(item -> suppression.matches(checkName, item.key())).toList();
-    }
-
-    private static <I extends CheckItem> CheckResult itemizedResult(
-            final ItemizedStatusCheck<I> check,
-            final List<I> items,
-            final List<I> unsuppressedItems,
-            final List<SuppressedCheckItem> suppressedItems) {
-        final var checkClass = check.getClass();
-        if (items.isEmpty()) {
-            return new CheckResult(checkClass, check.level(), CheckStatus.CHECK_PASSED);
-        }
-        if (suppressedItems.isEmpty()) {
-            return new CheckResult(
-                    checkClass,
-                    check.level(),
-                    new CheckFailed(check.failureReason(items), check.context(items)));
-        }
-        if (unsuppressedItems.isEmpty()) {
-            return new CheckResult(
-                    checkClass,
-                    CheckLevel.INFO,
-                    new CheckFailed(
-                            check.failureReason(items) + SUPPRESSED_REASON_SUFFIX,
-                            Map.of("suppressed", List.copyOf(suppressedItems))));
-        }
-        final var context = new LinkedHashMap<String, @Nullable Object>();
-        context.put("failures", check.context(unsuppressedItems));
-        context.put("suppressed", List.copyOf(suppressedItems));
-        return new CheckResult(
-                checkClass,
-                check.level(),
-                new CheckFailed(check.failureReason(unsuppressedItems), context));
-    }
-
-    /** Checks reporting no items can only be suppressed as a whole. */
-    private static Evaluation evaluatePlain(
-            final StatusCheck check, final List<CheckSuppression> suppressions) {
-        final var checkName = check.checkName();
-        final var result = check.result();
-        final var wholeCheckSuppressions =
-                suppressions.stream()
-                        .filter(suppression -> suppression.matches(checkName, null))
+        final var status =
+                items.isEmpty()
+                        ? CheckStatus.CHECK_PASSED
+                        : new CheckFailed(check.failureReason(items), check.context(items));
+        final var wholeCheckIds =
+                items.isEmpty() ? List.<UUID>of() : matchingIds(checkName, null, active);
+        final var itemResults =
+                items.stream()
+                        .map(CheckItem::key)
+                        .map(key -> new CheckItemResult(key, matchingIds(checkName, key, active)))
                         .toList();
-
-        if (!(result.result() instanceof final CheckFailed failed)) {
-            final var resolvedSuppressionIds =
-                    wholeCheckSuppressions.stream()
-                            .filter(suppression -> suppression.isUntilPassedOf(checkName))
-                            .map(CheckSuppression::id)
-                            .collect(toSet());
-            return new Evaluation(result, false, Set.of(), resolvedSuppressionIds);
-        }
-        if (wholeCheckSuppressions.isEmpty()) {
-            return new Evaluation(result, false, Set.of(), Set.of());
-        }
-
-        final var context = new LinkedHashMap<String, @Nullable Object>();
-        context.put(
-                "suppressionIds",
-                wholeCheckSuppressions.stream().map(CheckSuppression::id).toList());
-        context.put("context", failed.context());
-        final var suppressedResult =
+        return new Evaluation(
                 new CheckResult(
-                        result.check(),
-                        CheckLevel.INFO,
-                        new CheckFailed(failed.reason() + SUPPRESSED_REASON_SUFFIX, context));
-        return new Evaluation(suppressedResult, false, Set.of(), Set.of());
+                        check.getClass(),
+                        check.level(),
+                        status,
+                        checkName,
+                        wholeCheckIds,
+                        itemResults),
+                resolvedIds);
     }
 
-    private void resolveSuppressions(
-            final List<CheckSuppression> suppressions,
-            final List<Evaluation> evaluations,
-            final boolean allChecksEvaluated) {
-        final var resolvedSuppressionIds =
-                evaluations.stream()
-                        .flatMap(evaluation -> evaluation.resolvedSuppressionIds().stream())
-                        .collect(toCollection(HashSet::new));
-
-        // A suppression of an item in every check has passed once no check reports that item.
-        // Only decidable when all checks ran without throwing.
-        if (allChecksEvaluated && evaluations.stream().noneMatch(Evaluation::threw)) {
-            final var failingItemKeys =
-                    evaluations.stream()
-                            .flatMap(evaluation -> evaluation.failingItemKeys().stream())
-                            .collect(toSet());
-            suppressions.stream()
-                    .filter(suppression -> suppression.checkName() == null)
-                    .filter(suppression -> suppression.until() == CheckSuppression.Until.PASSED)
-                    .filter(suppression -> !failingItemKeys.contains(suppression.itemKey()))
-                    .map(CheckSuppression::id)
-                    .forEach(resolvedSuppressionIds::add);
-        }
-
+    private static <I extends CheckItem> boolean isResolved(
+            final ItemizedStatusCheck<I> check,
+            final String checkName,
+            final CheckSuppression suppression,
+            final List<I> items) {
+        final var matching =
+                items.stream().filter(item -> suppression.matches(checkName, item.key())).toList();
         try {
-            suppressionService.resolve(resolvedSuppressionIds);
+            return check.isResolved(suppression, matching);
         } catch (final RuntimeException e) {
-            logger.warn("Could not resolve check suppressions {}.", resolvedSuppressionIds, e);
+            logger.warn(
+                    "Could not evaluate recovery for check suppression {}.", suppression.id(), e);
+            return false;
         }
     }
 
-    private record Evaluation(
-            CheckResult result,
-            boolean threw,
-            Set<String> failingItemKeys,
-            Set<UUID> resolvedSuppressionIds) {}
+    private static Evaluation evaluatePlain(
+            final StatusCheck check,
+            final String checkName,
+            final List<CheckSuppression> suppressions,
+            final boolean resolve) {
+        final var observed = check.result();
+        final var wholeCheck =
+                applicableSuppressions(checkName, suppressions).stream()
+                        .filter(suppression -> suppression.itemKey() == null)
+                        .toList();
+        final var resolvedIds =
+                resolve && observed.result().passed()
+                        ? wholeCheck.stream()
+                                .filter(suppression -> suppression.isUntilPassedOf(checkName))
+                                .map(CheckSuppression::id)
+                                .collect(toSet())
+                        : Set.<UUID>of();
+        final var suppressionIds =
+                observed.result().passed()
+                        ? List.<UUID>of()
+                        : wholeCheck.stream().map(CheckSuppression::id).toList();
+        return new Evaluation(
+                new CheckResult(
+                        observed.check(),
+                        observed.level(),
+                        observed.result(),
+                        checkName,
+                        suppressionIds,
+                        List.of()),
+                resolvedIds);
+    }
+
+    private static List<CheckSuppression> applicableSuppressions(
+            final String checkName, final List<CheckSuppression> suppressions) {
+        final var now = Instant.now();
+        return suppressions.stream()
+                .filter(suppression ->
+                        suppression.appliesTo(checkName) && !suppression.isExpired(now))
+                .toList();
+    }
+
+    private static List<UUID> matchingIds(
+            final String checkName,
+            final @Nullable String itemKey,
+            final List<CheckSuppression> suppressions) {
+        return suppressions.stream()
+                .filter(suppression -> suppression.matches(checkName, itemKey))
+                .map(CheckSuppression::id)
+                .toList();
+    }
+
+    private record Evaluation(CheckResult result, Set<UUID> resolvedIds) {}
 }
