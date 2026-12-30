@@ -82,8 +82,9 @@ public final class StatusCheckService {
 
     /**
      * Runs checks and resolves check-specific {@link CheckSuppression.Until#PASSED} suppressions
-     * whose recovery condition is met. With a shared store, call this from the designated owner for
-     * the monitored checks.
+     * whose recovery condition is met. {@link
+     * ch.uetlib.monitoring.service.MonitoringService#heartbeat()} calls this; without a heartbeat,
+     * call it regularly yourself, or these suppressions only end when revoked or expired.
      */
     public CheckResults runChecksAndResolveSuppressions(final CheckLevel checkLevel) {
         return runChecks(checkLevel, null, true);

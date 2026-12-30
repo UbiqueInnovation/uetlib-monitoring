@@ -24,15 +24,14 @@ import java.util.UUID;
  *     ch.uetlib.monitoring.check.models.CheckItem#key(String, String)}), or {@code null} for every
  *     item (and for failures of checks that report no items)
  * @param until when the suppression ends, besides being revoked or expiring
- * @param expiresAt the latest time the suppression applies. A legacy entry may have {@code null}
- *     here and is retained for administration only.
+ * @param expiresAt the latest time the suppression applies
  */
 public record CheckSuppression(
         UUID id,
         @Nullable String checkName,
         @Nullable String itemKey,
         Until until,
-        @Nullable Instant expiresAt,
+        Instant expiresAt,
         @Nullable String comment,
         Instant createdAt) {
 
@@ -41,8 +40,9 @@ public record CheckSuppression(
         /**
          * A check-specific suppression ends when it matches no failures by default. An itemized
          * check can customize that rule through {@link
-         * ch.uetlib.monitoring.check.ItemizedStatusCheck#isResolved}. A designated check runner
-         * evaluates recovery. The expiry still applies if no runner resolves it.
+         * ch.uetlib.monitoring.check.ItemizedStatusCheck#isResolved}. {@link
+         * ch.uetlib.monitoring.check.StatusCheckService#runChecksAndResolveSuppressions}, which the
+         * heartbeat uses, evaluates recovery. The expiry applies regardless.
          */
         PASSED,
         /** Only when revoked or expired. */
@@ -80,6 +80,6 @@ public record CheckSuppression(
     }
 
     public boolean isExpired(final Instant now) {
-        return expiresAt != null && !expiresAt.isAfter(now);
+        return !expiresAt.isAfter(now);
     }
 }

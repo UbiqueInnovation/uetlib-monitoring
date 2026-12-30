@@ -150,24 +150,6 @@ class CheckSuppressionServiceTest {
     }
 
     @Test
-    void legacyEntryCanBeRevokedButCannotMuteChecks() {
-        final var legacy =
-                new CheckSuppression(
-                        UUID.randomUUID(),
-                        "JobCheck",
-                        null,
-                        Until.PASSED,
-                        null,
-                        null,
-                        Instant.EPOCH);
-        store.save(legacy);
-
-        assertThat(service.active()).containsExactly(legacy);
-        assertThat(service.activeForChecks()).isEmpty();
-        assertThat(service.revoke(legacy.id())).isTrue();
-    }
-
-    @Test
     void activeOfCheck() {
         final var ofJobCheck = service.create("JobCheck", null, Until.MANUAL, EXPIRY, null);
         final var ofOtherCheck = service.create("OtherCheck", null, Until.MANUAL, EXPIRY, null);
