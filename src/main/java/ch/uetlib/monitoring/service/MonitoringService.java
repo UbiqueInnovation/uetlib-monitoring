@@ -38,9 +38,14 @@ public class MonitoringService {
                 heartbeatFailEndpoint);
     }
 
+    /**
+     * Sends a failure heartbeat when an error-level result is eligible to alert. Also ends the
+     * suppressions that last until their check passes, see {@link
+     * StatusCheckService#runChecksAndResolveSuppressions}.
+     */
     public void heartbeat() {
-        final var results = statusCheckService.runChecks(CheckLevel.ERROR);
-        if (results.allPassed()) {
+        final var results = statusCheckService.runChecksAndResolveSuppressions(CheckLevel.ERROR);
+        if (!results.hasAlertableFailures()) {
             restClient.get().uri(heartbeatEndpoint).retrieve().toBodilessEntity();
         } else {
             restClient
