@@ -112,25 +112,19 @@ public class CheckSuppressionService implements AutoCloseable {
         return suppression;
     }
 
-    /** Lists unexpired entries, including legacy entries without an expiry for revocation. */
+    /** Lists unexpired suppressions. */
     public List<CheckSuppression> active() {
         return store.findActive(Instant.now());
     }
 
     /**
-     * Loads expiring suppressions for check runs. Set {@code
+     * Loads unexpired suppressions for check runs. Set {@code
      * ch.uetlib.monitoring.check-suppression.store-timeout-ms} to configure the wait for each
      * check-run store operation. The default is 500 milliseconds. A failed or timed-out read
      * returns an empty list, so the runner reports failures without applying suppressions.
      */
     public List<CheckSuppression> activeForChecks() {
-        return withinStoreDeadline(
-                "load suppressions",
-                () ->
-                        active().stream()
-                                .filter(suppression -> suppression.expiresAt() != null)
-                                .toList(),
-                List.of());
+        return withinStoreDeadline("load suppressions", this::active, List.of());
     }
 
     private void deleteExpired() {
@@ -173,7 +167,7 @@ public class CheckSuppressionService implements AutoCloseable {
     }
 
     /**
-     * Persists resolutions from the owner without delaying check results beyond the store timeout.
+     * Persists resolutions from a check run without delaying its results beyond the store timeout.
      */
     public void resolveForChecks(final Set<UUID> ids) {
         if (!ids.isEmpty()) {

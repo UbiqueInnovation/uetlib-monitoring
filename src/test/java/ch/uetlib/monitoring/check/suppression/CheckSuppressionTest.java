@@ -65,14 +65,13 @@ class CheckSuppressionTest {
                 .isFalse();
         assertThat(suppression("JobCheck", "job:a", Until.MANUAL).isUntilPassedOf("JobCheck"))
                 .isFalse();
-        // Resolved across all checks, not by a single one
+        // Without a checkName, no single check can resolve it
         assertThat(suppression(null, "job:a", Until.PASSED).isUntilPassedOf("JobCheck")).isFalse();
     }
 
     @Test
     void isExpired() {
         final var now = Instant.now();
-        assertThat(suppressionExpiringAt(null).isExpired(now)).isFalse();
         assertThat(suppressionExpiringAt(now.plusSeconds(1)).isExpired(now)).isFalse();
         assertThat(suppressionExpiringAt(now).isExpired(now)).isTrue();
         assertThat(suppressionExpiringAt(now.minus(Duration.ofDays(1))).isExpired(now)).isTrue();
@@ -81,10 +80,10 @@ class CheckSuppressionTest {
     private static CheckSuppression suppression(
             final @Nullable String checkName, final @Nullable String itemKey, final Until until) {
         return new CheckSuppression(
-                UUID.randomUUID(), checkName, itemKey, until, null, null, Instant.now());
+                UUID.randomUUID(), checkName, itemKey, until, Instant.MAX, null, Instant.now());
     }
 
-    private static CheckSuppression suppressionExpiringAt(final @Nullable Instant expiresAt) {
+    private static CheckSuppression suppressionExpiringAt(final Instant expiresAt) {
         return new CheckSuppression(
                 UUID.randomUUID(), "JobCheck", null, Until.MANUAL, expiresAt, null, Instant.now());
     }
